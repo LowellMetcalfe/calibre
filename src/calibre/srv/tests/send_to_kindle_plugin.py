@@ -1,8 +1,14 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2026, calibre contributors
 
+import json
 import importlib.util
+import shutil
+from contextlib import nullcontext
+from io import BytesIO
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 from calibre.srv.tests.base import BaseTest
 
@@ -58,16 +64,98 @@ class TestSendToKindlePlugin(BaseTest):
         self.assertFalse(added)
         self.assertEqual(len(accounts), 2)
 
-    def test_plugin_page_omits_redundant_title_and_renders_supported_formats(self):
-        page = self.plugin_module.kindle_page_html(42, ['epub', 'pdf'])
+    def test_plugin_page_omits_format_picker_and_promises_epub(self):
+        page = self.plugin_module.kindle_page_html(42)
         self.assertNotIn('<h1>', page)
-        self.assertNotIn('<p>Book', page)
         self.assertNotIn('__BOOK_TITLE__', page)
         self.assertIn('const bookId = 42;', page)
-        self.assertIn('<option value="epub">EPUB</option>', page)
-        self.assertIn('<option value="pdf">PDF</option>', page)
+        self.assertNotIn('id="format"', page)
+        self.assertIn('Books are sent as EPUB.', page)
+        self.assertIn('calibre will convert a supported format before sending.', page)
+        self.assertIn("data.state === 'converting'", page)
+        self.assertIn('<label>Send to', page)
+        self.assertIn('id="manual-label" hidden', page)
         self.assertIn('id="manual-recipient" type="email" autocomplete="email" placeholder="name@kindle.com" disabled', page)
+        self.assertIn('manualLabel.hidden = !manual;', page)
         self.assertIn('manualRecipient.disabled = !manual;', page)
+
+    def test_conversion_selects_a_supported_input_format(self):
+        choose_input = self.plugin_module._conversion_input_format
+        with patch('calibre.customize.ui.available_input_formats', return_value={'epub', 'azw3', 'docx', 'pdf', 'recipe'}):
+            self.assertEqual(choose_input({'DOCX'}), 'docx')
+            self.assertEqual(choose_input({'PDF', 'DOCX', 'AZW3'}), 'azw3')
+            self.assertIsNone(choose_input({'RECIPE'}))
+
+    def test_send_uses_existing_epub_even_when_request_names_another_format(self):
+        plugin = self.plugin_module
+        db = Mock()
+        db.safe_read_lock = nullcontext()
+        db.formats.return_value = ('EPUB', 'PDF')
+        db.get_metadata.return_value = SimpleNamespace(title='Test book')
+        db.format_metadata.return_value = {'size': 4}
+        db.copy_format_to.side_effect = lambda book_id, fmt, dest: dest.write(b'epub')
+        ctx = Mock()
+        ctx.has_id.return_value = True
+        rd = SimpleNamespace(
+            username='testuser',
+            request_body_file=BytesIO(json.dumps({'recipient': 'reader@kindle.com', 'format': 'pdf'}).encode()),
+        )
+        with (
+            patch.object(plugin, 'get_db', return_value=db),
+            patch.object(plugin, 'save_kindle_recipient'),
+            patch.object(plugin.threading, 'Thread') as thread,
+        ):
+            result = plugin._start_send(ctx, rd, 1)
+        job_id, path, _, _, temp_dir = thread.call_args.kwargs['args']
+        try:
+            self.assertEqual(db.copy_format_to.call_count, 1)
+            self.assertEqual(db.copy_format_to.call_args.args[:2], (1, 'EPUB'))
+            self.assertEqual(db.copy_format_to.call_args.args[2].name, path)
+            self.assertTrue(path.endswith('.epub'))
+            self.assertEqual(plugin._jobs[job_id]['state'], 'queued')
+            self.assertEqual(result['job_id'], job_id)
+            ctx.start_job.assert_not_called()
+        finally:
+            plugin._jobs.pop(job_id, None)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_send_queues_conversion_when_epub_is_missing(self):
+        plugin = self.plugin_module
+        db = Mock()
+        db.safe_read_lock = nullcontext()
+        db.formats.return_value = ('PDF', 'DOCX')
+        db.get_metadata.return_value = SimpleNamespace(title='Test book')
+        db.copy_format_to.side_effect = lambda book_id, fmt, dest: dest.write(b'book')
+        db.copy_cover_to.return_value = False
+        ctx = Mock()
+        ctx.has_id.return_value = True
+        ctx.start_job.return_value = 10
+        opf2 = ModuleType('calibre.ebooks.metadata.opf2')
+        opf2.metadata_to_opf = Mock(return_value=b'<package/>')
+        rd = SimpleNamespace(
+            username='testuser',
+            request_body_file=BytesIO(json.dumps({'recipient': 'reader@kindle.com'}).encode()),
+        )
+        with (
+            patch.object(plugin, 'get_db', return_value=db),
+            patch.object(plugin, 'save_kindle_recipient'),
+            patch('calibre.customize.ui.available_input_formats', return_value={'docx', 'pdf'}),
+            patch.dict('sys.modules', {'calibre.ebooks.metadata.opf2': opf2}),
+        ):
+            result = plugin._start_send(ctx, rd, 1)
+        job_data = ctx.start_job.call_args.kwargs['job_data']
+        job_id, temp_dir, _, _ = job_data
+        try:
+            self.assertEqual(result['job_id'], job_id)
+            self.assertEqual(plugin._jobs[job_id]['state'], 'converting')
+            self.assertEqual(plugin._jobs[job_id]['message'], 'Converting book to EPUB…')
+            self.assertEqual(db.copy_format_to.call_count, 1)
+            self.assertEqual(db.copy_format_to.call_args.args[:2], (1, 'DOCX'))
+            self.assertEqual(db.copy_format_to.call_args.args[2].name, ctx.start_job.call_args.kwargs['args'][0])
+            self.assertEqual(ctx.start_job.call_args.kwargs['args'][3:], ('epub', []))
+        finally:
+            plugin._jobs.pop(job_id, None)
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_plugin_exposes_only_namespaced_routes(self):
         plugin = self.plugin_module.SendToKindlePlugin(None)

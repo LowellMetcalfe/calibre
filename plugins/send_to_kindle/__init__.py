@@ -4,8 +4,10 @@
 """Content server endpoints for the Send to Kindle book-page action."""
 
 import json
+import logging
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -22,8 +24,7 @@ MAX_ATTACHMENT_SIZE = 50 * 1024 * 1024
 JOB_TTL = 10 * 60
 MAX_ACTIVE_JOBS = 4
 MAX_STORED_JOBS = 256
-KINDLE_FORMATS = frozenset({'docx', 'epub', 'htm', 'html', 'pdf', 'rtf', 'txt'})
-KINDLE_FORMAT_ORDER = ('epub', 'docx', 'rtf', 'txt', 'pdf', 'html', 'htm')
+CONVERSION_INPUT_FORMAT_ORDER = ('azw3', 'mobi', 'docx', 'rtf', 'odt', 'html', 'htm', 'txt', 'pdf')
 
 _jobs = {}
 _jobs_lock = threading.RLock()
@@ -57,6 +58,9 @@ select, input, button {
 label[aria-disabled="true"] {
     opacity: .55;
 }
+select {
+    cursor: pointer;
+}
 input:disabled {
     cursor: not-allowed;
 }
@@ -66,15 +70,13 @@ button { cursor: pointer; margin-top: .5rem; }
 </head>
 <body>
 <main>
-<label>Recipient
+<label>Send to
 <select id="recipient"></select>
 </label>
-<label id="manual-label">New Kindle email address
+<label id="manual-label" hidden>New Kindle email address
 <input id="manual-recipient" type="email" autocomplete="email" placeholder="name@kindle.com" disabled>
 </label>
-<label>Book format
-<select id="format">__FORMAT_OPTIONS__</select>
-</label>
+<p>Books are sent as EPUB. If this book does not already have an EPUB, calibre will convert a supported format before sending.</p>
 <button id="send" type="button">Send</button>
 <p id="status" role="status" aria-live="polite"></p>
 </main>
@@ -85,7 +87,6 @@ const apiBase = new URL('../', location.href);
 const recipient = document.getElementById('recipient');
 const manualLabel = document.getElementById('manual-label');
 const manualRecipient = document.getElementById('manual-recipient');
-const format = document.getElementById('format');
 const sendButton = document.getElementById('send');
 const status = document.getElementById('status');
 const manualValue = '__new_recipient__';
@@ -125,7 +126,7 @@ async function request(url, options) {
 
 function setRecipientMode() {
     const manual = recipient.value === manualValue;
-    manualLabel.setAttribute('aria-disabled', String(!manual));
+    manualLabel.hidden = !manual;
     manualRecipient.disabled = !manual;
     manualRecipient.required = manual;
 }
@@ -154,7 +155,7 @@ async function pollStatus(jobId) {
     try {
         const data = await request(new URL(`status/${encodeURIComponent(jobId)}`, apiBase));
         status.textContent = data.message || '';
-        if (data.state === 'queued' || data.state === 'sending') {
+        if (data.state === 'converting' || data.state === 'queued' || data.state === 'sending') {
             setTimeout(() => pollStatus(jobId), 1200);
         } else {
             sendButton.disabled = false;
@@ -178,7 +179,7 @@ async function sendBook() {
         const data = await request(new URL(`book/${bookId}`, apiBase), {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({recipient: address, format: format.value, library_id: libraryId})
+            body: JSON.stringify({recipient: address, library_id: libraryId})
         });
         if (!data.job_id) {
             throw new Error('The server returned an invalid job ID.');
@@ -193,10 +194,6 @@ async function sendBook() {
 recipient.addEventListener('change', setRecipientMode);
 sendButton.addEventListener('click', sendBook);
 syncDialogTheme();
-if (!format.options.length) {
-    status.textContent = 'This book has no format supported by Kindle email.';
-    sendButton.disabled = true;
-}
 loadRecipients();
 </script>
 </body>
@@ -277,13 +274,11 @@ def sanitize_attachment_name(title, fmt):
     return f'{title[:160]}.{fmt.lower()}'
 
 
-def kindle_page_html(book_id, formats):
-    options = ''.join(f'<option value="{escape(fmt, quote=True)}">{escape(fmt.upper())}</option>' for fmt in formats)
+def kindle_page_html(book_id):
     values = {
         '__BOOK_ID__': str(book_id),
-        '__FORMAT_OPTIONS__': options,
     }
-    return re.sub(r'__BOOK_ID__|__FORMAT_OPTIONS__', lambda match: values[match.group()], _KINDLE_PAGE)
+    return re.sub(r'__BOOK_ID__', lambda match: values[match.group()], _KINDLE_PAGE)
 
 
 def html_endpoint(ctx, rd, route, output):
@@ -298,7 +293,7 @@ def _purge_expired_jobs(now=None):
         _jobs.pop(key, None)
 
 
-def _deliver(job_id, path, recipient, filename):
+def _deliver(job_id, path, recipient, filename, temp_dir):
     with _jobs_lock:
         job = _jobs.get(job_id)
         if job is not None:
@@ -347,9 +342,60 @@ def _deliver(job_id, path, recipient, filename):
                 job.update(state='sent', message='The book was sent to Amazon.')
     finally:
         try:
-            os.remove(path)
+            shutil.rmtree(temp_dir)
         except OSError:
             pass
+
+
+def _conversion_input_format(formats):
+    from calibre.customize.ui import available_input_formats
+    from calibre.srv.utils import is_recipe_fmt
+
+    available = {fmt.lower() for fmt in available_input_formats()}
+    candidates = {fmt.lower() for fmt in formats} & available
+    candidates = {fmt for fmt in candidates if not is_recipe_fmt(fmt)}
+    for fmt in CONVERSION_INPUT_FORMAT_ORDER:
+        if fmt in candidates:
+            return fmt
+    return sorted(candidates)[0] if candidates else None
+
+
+def _conversion_done(job):
+    job_id, temp_dir, recipient, filename = job.data
+    with _jobs_lock:
+        status = _jobs.get(job_id)
+        if status is None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return
+        if job.failed:
+            error = job.traceback or job.read_log()
+            logging.getLogger(__name__).error('EPUB conversion for Send to Kindle failed: %s', error)
+            status.update(state='failed', message='EPUB conversion failed. Check the server log for details.')
+        else:
+            path = os.path.join(temp_dir, 'output.epub')
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                status.update(state='failed', message='EPUB conversion did not produce an output file. Check the server log.')
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            else:
+                if size > MAX_ATTACHMENT_SIZE:
+                    status.update(state='failed', message='The converted EPUB is larger than the 50 MiB email limit.')
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                else:
+                    status.update(state='queued', message='EPUB conversion complete. Queuing email…')
+                    try:
+                        threading.Thread(
+                            target=_deliver,
+                            args=(job_id, path, recipient, filename, temp_dir),
+                            name='CalibreKindleEmail',
+                            daemon=True,
+                        ).start()
+                    except Exception:
+                        status.update(state='failed', message='Could not start email delivery. Check the server log.')
+                        shutil.rmtree(temp_dir, ignore_errors=True)
+        if job.failed:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def _start_send(ctx, rd, book_id):
@@ -360,13 +406,7 @@ def _start_send(ctx, rd, book_id):
         if not isinstance(data, dict):
             raise TypeError('request body must be an object')
         recipient = normalize_kindle_address(data['recipient'])
-        requested_fmt = data['format']
-        if not isinstance(requested_fmt, str):
-            raise TypeError('format must be a string')
-        fmt = requested_fmt.lower().lstrip('.')
         library_id = data.get('library_id')
-        if fmt not in KINDLE_FORMATS:
-            raise ValueError('This book format is not supported for Kindle email')
     except (KeyError, TypeError, ValueError) as err:
         raise HTTPBadRequest(f'Invalid send request: {err}')
     except Exception as err:
@@ -375,53 +415,87 @@ def _start_send(ctx, rd, book_id):
     db = get_db(ctx, rd, library_id)
     if not ctx.has_id(rd, db, book_id):
         raise BookNotFound(book_id, db)
-    with db.safe_read_lock:
-        format_data = db.format_metadata(book_id, fmt.upper())
-        if not format_data:
-            raise HTTPBadRequest(f'The book does not have a {fmt.upper()} format')
-        size = format_data.get('size')
-        if size is not None and size > MAX_ATTACHMENT_SIZE:
-            raise HTTPBadRequest('The selected book format is larger than the 50 MiB email limit')
-        metadata = db.get_metadata(book_id, get_cover=False)
-        filename = sanitize_attachment_name(metadata.title, fmt)
-        fd, path = tempfile.mkstemp(prefix='calibre-kindle-', suffix='.' + fmt)
-        try:
-            with os.fdopen(fd, 'wb') as dest:
-                db.copy_format_to(book_id, fmt.upper(), dest)
-        except Exception:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-            raise
-
-    save_kindle_recipient(recipient)
     with _jobs_lock:
         _purge_expired_jobs()
-        if sum(job['state'] in {'queued', 'sending'} for job in _jobs.values()) >= MAX_ACTIVE_JOBS:
-            os.remove(path)
+        if sum(job['state'] in {'converting', 'queued', 'sending'} for job in _jobs.values()) >= MAX_ACTIVE_JOBS:
             raise HTTPForbidden('The server is currently sending the maximum number of Kindle emails')
         if len(_jobs) >= MAX_STORED_JOBS:
             finished = [key for key, job in _jobs.items() if job['state'] in {'sent', 'failed'}]
             for key in finished[:len(_jobs) - MAX_STORED_JOBS + 1]:
                 _jobs.pop(key, None)
             if len(_jobs) >= MAX_STORED_JOBS:
-                os.remove(path)
                 raise HTTPForbidden('The server has too many recent email jobs; try again later')
         job_id = uuid.uuid4().hex
         _jobs[job_id] = {
             'created': time.monotonic(),
             'username': rd.username,
-            'state': 'queued',
-            'message': 'Email queued for delivery…',
+            'state': 'converting',
+            'message': 'Preparing EPUB…',
         }
-        thread = threading.Thread(target=_deliver, args=(job_id, path, recipient, filename), name='CalibreKindleEmail', daemon=True)
-        try:
+
+    temp_dir = tempfile.mkdtemp(prefix='calibre-kindle-')
+    try:
+        with db.safe_read_lock:
+            formats = {fmt.lower() for fmt in db.formats(book_id)}
+            metadata = db.get_metadata(book_id)
+            filename = sanitize_attachment_name(metadata.title, 'epub')
+            if 'epub' in formats:
+                format_data = db.format_metadata(book_id, 'EPUB')
+                size = format_data.get('size')
+                if size is not None and size > MAX_ATTACHMENT_SIZE:
+                    raise HTTPBadRequest('The EPUB is larger than the 50 MiB email limit')
+                path = os.path.join(temp_dir, 'book.epub')
+                with open(path, 'wb') as dest:
+                    db.copy_format_to(book_id, 'EPUB', dest)
+                input_fmt = None
+            else:
+                input_fmt = _conversion_input_format(formats)
+                if input_fmt is None:
+                    raise HTTPBadRequest('This book has no format calibre can convert to EPUB')
+                path = os.path.join(temp_dir, 'input.' + input_fmt)
+                with open(path, 'wb') as dest:
+                    db.copy_format_to(book_id, input_fmt.upper(), dest)
+                from calibre.ebooks.metadata.opf2 import metadata_to_opf
+
+                opf_path = os.path.join(temp_dir, 'metadata.opf')
+                with open(opf_path, 'wb') as opf:
+                    opf.write(metadata_to_opf(metadata, mark_fallback_language=True))
+                cover_path = os.path.join(temp_dir, 'cover.jpeg')
+                with open(cover_path, 'wb') as cover:
+                    cover_copied = db.copy_cover_to(book_id, cover)
+                if not cover_copied:
+                    os.remove(cover_path)
+
+        save_kindle_recipient(recipient)
+        if input_fmt is None:
+            with _jobs_lock:
+                _jobs[job_id].update(state='queued', message='Preparing EPUB for email…')
+            thread = threading.Thread(
+                target=_deliver,
+                args=(job_id, path, recipient, filename, temp_dir),
+                name='CalibreKindleEmail',
+                daemon=True,
+            )
             thread.start()
-        except Exception:
+        else:
+            with _jobs_lock:
+                _jobs[job_id].update(state='converting', message='Converting book to EPUB…')
+            cover_path = cover_path if cover_copied else None
+            conversion_id = ctx.start_job(
+                'Convert book to EPUB for Kindle',
+                'calibre.srv.convert',
+                'convert_book',
+                args=(path, opf_path, cover_path, 'epub', []),
+                job_done_callback=_conversion_done,
+                job_data=(job_id, temp_dir, recipient, filename),
+            )
+            if conversion_id is None:
+                raise RuntimeError('The conversion job could not be started')
+    except Exception:
+        with _jobs_lock:
             _jobs.pop(job_id, None)
-            os.remove(path)
-            raise
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
     return {'job_id': job_id}
 
 
@@ -446,10 +520,7 @@ class SendToKindlePlugin(ContentServerPlugin):
             db = get_db(ctx, rd, library_id)
             if not ctx.has_id(rd, db, book_id):
                 raise BookNotFound(book_id, db)
-            with db.safe_read_lock:
-                formats = {fmt.lower() for fmt in db.formats(book_id)}
-            formats = [fmt for fmt in KINDLE_FORMAT_ORDER if fmt in formats]
-            return kindle_page_html(book_id, formats)
+            return kindle_page_html(book_id)
 
         @endpoint('/send-to-kindle/recipients', postprocess=json_endpoint)
         def recipients(ctx, rd):
@@ -473,9 +544,6 @@ class SendToKindlePlugin(ContentServerPlugin):
                 job = _jobs.get(job_id)
                 if job is None or job['username'] != rd.username:
                     raise HTTPNotFound(f'No email job with id: {job_id}')
-                if job['state'] == 'queued':
-                    job['state'] = 'sending'
-                    job['message'] = 'Sending email…'
                 return {'state': job['state'], 'message': job['message']}
 
         return capabilities, send_to_kindle_page, recipients, send, status

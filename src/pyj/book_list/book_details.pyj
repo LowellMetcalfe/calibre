@@ -49,7 +49,6 @@ DATA_FILES_CLASS = 'book-details-data-files'
 FORMAT_PRIORITIES = [
     'EPUB', 'AZW3', 'DOCX', 'LIT', 'MOBI', 'ODT', 'RTF', 'MD', 'MARKDOWN', 'TXT', 'PDF'
 ]
-KINDLE_EMAIL_FORMATS = {'DOCX', 'EPUB', 'HTM', 'HTML', 'PDF', 'RTF', 'TXT'}
 
 
 def sort_formats_key(fmt):
@@ -813,17 +812,7 @@ def download_book(book_id):
     download_format(book_id, fmt)
 
 
-def kindle_email_formats(metadata):
-    ans = []
-    for fmt in metadata.formats or []:
-        fmt = fmt.toUpperCase()
-        if fmt in KINDLE_EMAIL_FORMATS:
-            ans.push(fmt)
-    ans.sort(def (a, b): return sort_formats_key(a) - sort_formats_key(b);)
-    return ans
-
-
-def add_send_to_kindle_action(actions, book_id, metadata):
+def add_send_to_kindle_action(actions, before_button, book_id, metadata):
     def on_capabilities(end_type, xhr, ev):
         if end_type is not 'load':
             return  # The optional server plugin is not installed or enabled.
@@ -833,15 +822,12 @@ def add_send_to_kindle_action(actions, book_id, metadata):
             return
         if not data.available:
             return
-        formats = kindle_email_formats(metadata)
         configured = bool(data.configured)
         tooltip = _('Send this book to a Kindle email address')
         if not configured:
             tooltip = _('Configure the email From address in Preferences before sending')
-        elif not formats:
-            tooltip = _('This book has no format supported by Kindle email')
         def open_send_to_kindle():
-            if not configured or not formats:
+            if not configured:
                 return
             url = absolute_path('/send-to-kindle/ui/' + book_id) + '?library_id=' + encodeURIComponent(current_library_id())
             create_custom_dialog('', def (parent, close_modal):
@@ -853,10 +839,10 @@ def add_send_to_kindle_action(actions, book_id, metadata):
                 parent.appendChild(E.div(class_='button-box', create_button(_('Close'), 'close', close_modal)))
             )
         button = create_button(_('Send to Kindle'), 'send', open_send_to_kindle, tooltip)
-        if not configured or not formats:
+        if not configured:
             button.setAttribute('aria-disabled', 'true')
             button.style.opacity = '0.6'
-        actions.appendChild(button)
+        actions.insertBefore(button, before_button)
 
     ajax('/send-to-kindle/capabilities', on_capabilities).send()
 
@@ -967,7 +953,6 @@ def render_book(container_id, book_id):
         row.style.display = 'none'
     # Put buttons into actions block (keeps hero tidy)
     actions.appendChild(row)
-    add_send_to_kindle_action(actions, book_id, metadata)
 
     # Secondary actions: Convert/Edit/Delete + More actions.
     # These are placed right below the Read/Download buttons, and "More actions"
@@ -1026,8 +1011,10 @@ def render_book(container_id, book_id):
     row2.appendChild(create_button(_('Convert'), 'convert', on_convert, _('Convert this book to another format [C]')))
     row2.appendChild(create_button(_('Edit'), 'edit', on_edit, _('Edit the metadata for this book [E]')))
     row2.appendChild(create_button(_('Delete'), 'trash', on_delete, _('Delete this book')))
-    row2.appendChild(create_button('', 'ellipsis-v', on_more, _('More actions')))
+    more_button = create_button('', 'ellipsis-v', on_more, _('More actions'))
+    row2.appendChild(more_button)
     actions.appendChild(row2)
+    add_send_to_kindle_action(row2, more_button, book_id, metadata)
 
     # Details section (full metadata)
     details = E.div(class_='cs-bd-details')

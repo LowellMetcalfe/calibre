@@ -14,7 +14,7 @@ from calibre.srv.tests.base import BaseTest
 
 
 def load_plugin_module():
-    repo_root = Path(__file__).resolve().parents[4]
+    repo_root = Path(__file__).resolve().parents[2]
     path = repo_root / 'plugins' / 'send_to_kindle' / '__init__.py'
     spec = importlib.util.spec_from_file_location('send_to_kindle_plugin_test', path)
     module = importlib.util.module_from_spec(spec)

@@ -503,8 +503,16 @@ class SendToKindlePlugin(ContentServerPlugin):
     name = 'Send to Kindle from Content Server'
     description = 'Send books to a Kindle email address from the content server book page'
     author = 'calibre community'
-    version = (1, 0, 0)
+    version = (1, 1, 0)
     minimum_calibre_version = (9, 12, 0)
+
+    def book_details_actions(self, book_id):
+        return ({
+            'label': 'Send to Kindle',
+            'url': f'/send-to-kindle/ui/{book_id}',
+            'icon': 'send',
+            'tooltip': 'Send this book to a Kindle email address',
+        },)
 
     def content_server_endpoints(self):
         @endpoint('/send-to-kindle/capabilities', auth_required=False, postprocess=json_endpoint)

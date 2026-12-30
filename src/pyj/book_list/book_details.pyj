@@ -812,39 +812,43 @@ def download_book(book_id):
     download_format(book_id, fmt)
 
 
-def add_send_to_kindle_action(actions, before_button, book_id):
-    def on_capabilities(end_type, xhr, ev):
+def open_book_action(action):
+    url = absolute_path(action.url)
+    url += ('&' if '?' in url else '?') + 'library_id=' + encode_query_component(current_library_id())
+    create_custom_dialog(action.label, def (parent, close_modal):
+        parent.appendChild(E.iframe(
+            src=url,
+            title=action.label,
+            style='width:min(34rem, 80vw); height:20rem; max-width:100%; border:0',
+        ))
+        parent.appendChild(E.div(class_='button-box', create_button(_('Close'), 'close', close_modal)))
+    )
+
+
+def add_content_server_book_actions(actions, before_button, book_id):
+    def on_actions(end_type, xhr, ev):
         if end_type is not 'load':
             return
         try:
             data = JSON.parse(xhr.responseText)
         except Exception:
             return
-        if not data.available:
+        if not Array.isArray(data):
             return
-        configured = bool(data.configured)
-        tooltip = _('Send this book to a Kindle email address')
-        if not configured:
-            tooltip = _('Configure the email From address in Preferences before sending')
-        def open_send_to_kindle():
-            if not configured:
-                return
-            url = absolute_path('/send-to-kindle/ui/' + book_id) + '?library_id=' + encodeURIComponent(current_library_id())
-            create_custom_dialog('', def (parent, close_modal):
-                parent.appendChild(E.iframe(
-                    src=url,
-                    title=_('Send to Kindle'),
-                    style='width:min(34rem, 80vw); height:20rem; max-width:100%; border:0',
-                ))
-                parent.appendChild(E.div(class_='button-box', create_button(_('Close'), 'close', close_modal)))
-            )
-        button = create_button(_('Send to Kindle'), 'send', open_send_to_kindle, tooltip)
-        if not configured:
-            button.setAttribute('aria-disabled', 'true')
-            button.style.opacity = '0.6'
-        actions.insertBefore(button, before_button)
+        for action in data:
+            if (not action or jstype(action) is not 'object' or Array.isArray(action)
+                    or jstype(action.label) is not 'string' or jstype(action.url) is not 'string'
+                    or not action.url.startsWith('/') or action.url.startsWith('//')):
+                continue
+            enabled = action.enabled is not False
+            button = create_button(action.label, action.icon or 'ellipsis-h',
+                open_book_action.bind(None, action) if enabled else None, action.tooltip)
+            if not enabled:
+                button.setAttribute('aria-disabled', 'true')
+                button.style.opacity = '0.6'
+            actions.insertBefore(button, before_button)
 
-    ajax('/send-to-kindle/capabilities', on_capabilities).send()
+    ajax('/ajax/book-actions/' + book_id + '/' + encode_query_component(current_library_id()), on_actions).send()
 
 
 def next_book(book_id, delta):
@@ -1014,7 +1018,7 @@ def render_book(container_id, book_id):
     more_button = create_button('', 'ellipsis-v', on_more, _('More actions'))
     row2.appendChild(more_button)
     actions.appendChild(row2)
-    add_send_to_kindle_action(row2, more_button, book_id)
+    add_content_server_book_actions(row2, more_button, book_id)
 
     # Details section (full metadata)
     details = E.div(class_='cs-bd-details')

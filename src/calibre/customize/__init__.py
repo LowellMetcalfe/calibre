@@ -5,7 +5,7 @@ import importlib
 import os
 import sys
 import zipfile
-from typing import TYPE_CHECKING
+from typing import NamedTuple, TYPE_CHECKING
 
 from calibre.constants import ismacos, iswindows, numeric_version
 from calibre.ptempfile import PersistentTemporaryFile
@@ -1081,17 +1081,25 @@ class AIProviderPlugin(Plugin):  # {{{
 # }}}
 
 
+class BookAction(NamedTuple):
+    label: str
+    url: str
+    icon: str = 'ellipsis-h'
+    tooltip: str = ''
+    enabled: bool = True
+
+
 class ContentServerPlugin(Plugin):  # {{{
     type = _('Content server')
     supported_platforms = ['windows', 'osx', 'linux']
     # minimum version when support for this plugin type was added
     minimum_calibre_version = (9, 12, 0)
 
-    def book_details_actions(self, book_id: int) -> Sequence[dict[str, object]]:
-        """Return optional actions for a book's details page.
+    def book_details_actions(self) -> Sequence[BookAction]:
+        """Return actions for book details pages.
 
-        Each action is a dictionary with a label and a relative URL. Optional
-        keys are icon, tooltip, and enabled.
+        URLs may contain {book_id} and {library_id} placeholders. They must
+        start with a single slash.
         """
         return ()
 

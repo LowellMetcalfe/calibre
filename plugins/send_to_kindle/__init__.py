@@ -14,7 +14,7 @@ import time
 import uuid
 from html import escape
 
-from calibre.customize import ContentServerPlugin
+from calibre.customize import BookAction, ContentServerPlugin
 from calibre.srv.errors import BookNotFound, HTTPBadRequest, HTTPForbidden, HTTPNotFound
 from calibre.srv.routes import endpoint
 from calibre.srv.routes import json as json_endpoint
@@ -506,12 +506,14 @@ class SendToKindlePlugin(ContentServerPlugin):
     version = (1, 1, 0)
     minimum_calibre_version = (9, 12, 0)
 
-    def book_details_actions(self, book_id):
+    def book_details_actions(self):
         return ({
-            'label': 'Send to Kindle',
-            'url': f'/send-to-kindle/ui/{book_id}',
-            'icon': 'send',
-            'tooltip': 'Send this book to a Kindle email address',
+            BookAction(
+                label='Send to Kindle',
+                url='/send-to-kindle/ui/{book_id}',
+                icon='send',
+                tooltip='Send this book to a Kindle email address',
+            ),
         },)
 
     def content_server_endpoints(self):

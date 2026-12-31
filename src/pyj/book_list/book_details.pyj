@@ -812,9 +812,19 @@ def download_book(book_id):
     download_format(book_id, fmt)
 
 
-def open_book_action(action):
-    url = absolute_path(action.url)
-    url += ('&' if '?' in url else '?') + 'library_id=' + encode_query_component(current_library_id())
+def open_book_action(action, book_id):
+    library_id = current_library_id()
+    url = action.url.replace('{book_id}', encode_query_component(book_id.toString()))
+    url = url.replace('{library_id}', encode_query_component(library_id))
+    fragment = ''
+    hash_pos = url.indexOf('#')
+    if hash_pos >= 0:
+        fragment = url.substr(hash_pos)
+        url = url.substr(0, hash_pos)
+    url = absolute_path(url)
+    url += ('&' if '?' in url else '?') + 'library_id=' + encode_query_component(library_id)
+    if fragment:
+        url += fragment
     create_custom_dialog(action.label, def (parent, close_modal):
         parent.appendChild(E.iframe(
             src=url,
@@ -826,29 +836,20 @@ def open_book_action(action):
 
 
 def add_content_server_book_actions(actions, before_button, book_id):
-    def on_actions(end_type, xhr, ev):
-        if end_type is not 'load':
-            return
-        try:
-            data = JSON.parse(xhr.responseText)
-        except Exception:
-            return
-        if not Array.isArray(data):
-            return
-        for action in data:
-            if (not action or jstype(action) is not 'object' or Array.isArray(action)
-                    or jstype(action.label) is not 'string' or jstype(action.url) is not 'string'
-                    or not action.url.startsWith('/') or action.url.startsWith('//')):
-                continue
-            enabled = action.enabled is not False
-            button = create_button(action.label, action.icon or 'ellipsis-h',
-                open_book_action.bind(None, action) if enabled else None, action.tooltip)
-            if not enabled:
-                button.setAttribute('aria-disabled', 'true')
-                button.style.opacity = '0.6'
-            actions.insertBefore(button, before_button)
-
-    ajax('/ajax/book-actions/' + book_id + '/' + encode_query_component(current_library_id()), on_actions).send()
+    interface_data = get_interface_data()
+    for action in interface_data.book_details_actions or []:
+        if (not action or jstype(action) is not 'object' or Array.isArray(action)
+                or jstype(action.label) is not 'string' or jstype(action.url) is not 'string'
+                or not action.url.startsWith('/') or action.url.startsWith('//')):
+            console.error('Invalid book details action in interface data:', action)
+            continue
+        enabled = action.enabled is not False
+        button = create_button(action.label, action.icon or 'ellipsis-h',
+            open_book_action.bind(None, action, book_id) if enabled else None, action.tooltip)
+        if not enabled:
+            button.setAttribute('aria-disabled', 'true')
+            button.style.opacity = '0.6'
+        actions.insertBefore(button, before_button)
 
 
 def next_book(book_id, delta):

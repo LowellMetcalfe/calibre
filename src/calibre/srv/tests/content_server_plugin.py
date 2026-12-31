@@ -15,28 +15,39 @@ if TYPE_CHECKING:
 
 class TestContentServerPlugin(BaseTest):
     def test_default_book_details_actions(self) -> None:
-        from calibre.customize import ContentServerPlugin
+        from calibre.customize import BookAction, ContentServerPlugin
 
-        self.assertEqual(ContentServerPlugin(None).book_details_actions(42), ())
+        self.assertEqual(ContentServerPlugin(None).book_details_actions(), ())
+        action = BookAction('Test', '/test/{book_id}/{library_id}', 'send', 'Test action')
+        self.assertEqual(action.url, '/test/{book_id}/{library_id}')
 
     def test_book_details_actions_are_aggregated(self) -> None:
-        from calibre.srv.ajax import book_actions
+        from calibre.customize import BookAction
+        from calibre.srv.code import book_details_actions
 
-        actions = [{'label': 'Test action', 'url': '/test/action/42'}]
+        class WorkingPlugin:
+            name = 'Working'
 
-        class TestPlugin:
-            name = 'Test Content Plugin'
+            def book_details_actions(self):
+                return (BookAction('Test', '/test/{book_id}', 'send', 'Test action'),)
 
-            def book_details_actions(self, book_id: int) -> list[dict[str, object]]:
-                return actions
+        class BrokenPlugin:
+            name = 'Broken'
 
-        ctx, rd, db = Mock(), Mock(), Mock()
-        ctx.has_id.return_value = True
-        with (
-            patch('calibre.srv.ajax.get_db', return_value=db),
-            patch('calibre.customize.ui.content_server_plugins', return_value=(TestPlugin(),)),
-        ):
-            self.assertEqual(book_actions(ctx, rd, 42, 'library'), actions)
+            def book_details_actions(self):
+                raise RuntimeError('broken')
+
+        ctx, rd = Mock(), Mock()
+        ctx.log = None
+        rd.opts.url_prefix = '/calibre'
+        with patch('calibre.srv.code.content_server_plugins', return_value=(BrokenPlugin(), WorkingPlugin())):
+            self.assertEqual(book_details_actions(ctx, rd), [{
+                'label': 'Test',
+                'url': '/calibre/test/{book_id}',
+                'icon': 'send',
+                'tooltip': 'Test action',
+                'enabled': True,
+            }])
 
     def test_basic_endpoint_registration(self) -> None:
         from calibre.customize import ContentServerPlugin

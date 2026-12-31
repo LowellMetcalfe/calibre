@@ -181,15 +181,19 @@ class TestSendToKindlePlugin(BaseTest):
         self.assertEqual(endpoints_by_route['/send-to-kindle/book/{book_id}'].ok_code, 200)
 
     def test_plugin_adds_send_action_to_book_details(self):
+        from calibre.customize import BookAction
+
         plugin = self.plugin_module.SendToKindlePlugin(None)
         self.assertEqual(plugin.version, (1, 1, 0))
         self.assertEqual(
-            plugin.book_details_actions(42),
+            plugin.book_details_actions(),
             ({
-                'label': 'Send to Kindle',
-                'url': '/send-to-kindle/ui/42',
-                'icon': 'send',
-                'tooltip': 'Send this book to a Kindle email address',
+                BookAction(
+                    label='Send to Kindle',
+                    url='/send-to-kindle/ui/{book_id}',
+                    icon='send',
+                    tooltip='Send this book to a Kindle email address',
+                ),
             },),
         )
 

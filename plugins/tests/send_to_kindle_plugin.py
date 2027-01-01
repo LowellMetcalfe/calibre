@@ -180,6 +180,23 @@ class TestSendToKindlePlugin(BaseTest):
         self.assertEqual(endpoints_by_route['/send-to-kindle/book/{book_id}'].methods, frozenset({'POST'}))
         self.assertEqual(endpoints_by_route['/send-to-kindle/book/{book_id}'].ok_code, 200)
 
+    def test_plugin_adds_send_action_to_book_details(self):
+        from calibre.customize import BookAction
+
+        plugin = self.plugin_module.SendToKindlePlugin(None)
+        self.assertEqual(plugin.version, (1, 1, 0))
+        self.assertEqual(
+            plugin.book_details_actions(),
+            ({
+                BookAction(
+                    label='Send to Kindle',
+                    url='/send-to-kindle/ui/{book_id}',
+                    icon='send',
+                    tooltip='Send this book to a Kindle email address',
+                ),
+            },),
+        )
+
     def test_static_capabilities_route_does_not_match_book_route(self):
         from calibre.srv.routes import Router
 
